@@ -1,11 +1,13 @@
+
 import express from "express";
 
-import { readJson, writeJson } from "../utils/fileStorage.js";
+import pool from "../config/db.js";
 import { authMiddleware } from "../middleware/authMiddleware.js";
 
 const profileRouter = express.Router();
+
 const allowedSexValues = ["male", "female", "other"];
-// Verify these 4 exact string values against your assignment's Step 1/2
+
 const allowedWorkoutSplits = [
   "push_pull_legs",
   "upper_lower",
@@ -13,50 +15,65 @@ const allowedWorkoutSplits = [
   "bro_split",
 ];
 
+// GET PROFILE
 profileRouter.get("/", authMiddleware, async (req, res) => {
   const userID = req.user.id;
+
   if (!userID) {
     return res.status(401).json({
       message: "unauthorized invalid token",
     });
   }
+
   try {
-    const fileData = await readJson("users");
-    if (!Array.isArray(fileData)) {
-      return res.status(500).json({
-        message: "Internal server error",
-      });
-    }
-    const existingUser = fileData.find((obj) => {
-      return obj.id === userID;
-    });
+    // Fetch profile from PostgreSQL
+    const result = await pool.query(
+      `SELECT profile
+       FROM public.users
+       WHERE id = $1`,
+      [userID]
+    );
+
+    const existingUser = result.rows[0];
+
     if (!existingUser) {
       return res.status(404).json({
         message: "user not found",
       });
     }
+
     if (!existingUser.profile) {
       return res.status(404).json({
         message: "user dont have profile yet",
       });
     }
-    const { profile } = existingUser;
-    res.status(200).json({
+
+    return res.status(200).json({
       message: "success",
-      profile,
+      profile: existingUser.profile,
     });
-  } catch (v2) {
-    console.log("Invalid error occured in login " + v2);
+
+  } catch (error) {
+    console.error("Getting profile failed:", error);
+
     return res.status(500).json({
       message: "Internal server error",
     });
   }
 });
 
+// UPDATE PROFILE
 profileRouter.put("/", authMiddleware, async (req, res) => {
-  // 1. Add workoutSplit to the destructuring
-  const { age, sex, height, weight, targetWeight, workoutSplit } = req.body;
+  const {
+    age,
+    sex,
+    height,
+    weight,
+    targetWeight,
+    workoutSplit,
+  } = req.body || {};
 
+  // Input validation
   if (
     !Number.isFinite(age) ||
     !sex ||
@@ -68,20 +85,17 @@ profileRouter.put("/", authMiddleware, async (req, res) => {
     typeof weight !== "number" ||
     typeof targetWeight !== "number" ||
     typeof sex !== "string" ||
-    // 3. Validate that workoutSplit is a string (also catches missing/undefined)
     typeof workoutSplit !== "string" ||
-    // Age must be an integer from 16 to 100
     !Number.isInteger(age) ||
     age < 16 ||
     age > 100 ||
-    // Height, weight, and target weight must be positive numbers (> 0)
     height <= 0 ||
     weight <= 0 ||
     targetWeight <= 0 ||
-    // Sex must be one of your explicitly allowed values
     !allowedSexValues.includes(sex.trim().toLowerCase()) ||
-    // 4. Check that workoutSplit exists in allowedWorkoutSplits
-    !allowedWorkoutSplits.includes(workoutSplit.trim().toLowerCase())
+    !allowedWorkoutSplits.includes(
+      workoutSplit.trim().toLowerCase()
+    )
   ) {
     return res.status(400).json({
       message: "Invalid inputs. Please check all profile fields.",
@@ -89,33 +103,15 @@ profileRouter.put("/", authMiddleware, async (req, res) => {
   }
 
   const userID = req.user.id;
+
   if (!userID) {
     return res.status(401).json({
       message: "unautherized invalid token",
     });
   }
+
   try {
-    const fileData = await readJson("users");
-    if (!Array.isArray(fileData)) {
-      return res.status(500).json({
-        message: "Internal server error",
-      });
-    }
-    const existingUser = fileData.find((obj) => {
-      return obj.id === userID;
-    });
-
-    const existingUserIndex = fileData.findIndex((obj) => {
-      return obj.id === userID;
-    });
-
-    if (!existingUser || existingUserIndex === -1) {
-      return res.status(404).json({
-        message: "user not found",
-      });
-    }
-
-    // 5. Add workoutSplit to newProfile object
+    // Create updated profile
     const newProfile = {
       age,
       sex: sex.trim().toLowerCase(),
@@ -125,19 +121,29 @@ profileRouter.put("/", authMiddleware, async (req, res) => {
       workoutSplit: workoutSplit.trim().toLowerCase(),
     };
 
-    const updatedUser = {
-      ...existingUser,
-      profile: newProfile,
-    };
+    // Update profile in PostgreSQL
+    const result = await pool.query(
+      `UPDATE public.users
+       SET profile = $1::jsonb
+       WHERE id = $2
+       RETURNING profile`,
+      [JSON.stringify(newProfile), userID]
+    );
 
-    fileData[existingUserIndex] = updatedUser;
-    await writeJson(fileData, "users");
-    res.status(200).json({
+    if (result.rowCount === 0) {
+      return res.status(404).json({
+        message: "user not found",
+      });
+    }
+
+    return res.status(200).json({
       message: "profile added/updated successfully",
-      profile: newProfile,
+      profile: result.rows[0].profile,
     });
-  } catch (v2) {
-    console.log("Invalid error occured in login " + v2);
+
+  } catch (error) {
+    console.error("Updating profile failed:", error);
+
     return res.status(500).json({
       message: "Internal server error",
     });

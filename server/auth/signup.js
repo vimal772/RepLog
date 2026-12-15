@@ -3,53 +3,28 @@ import bcrypt from "bcrypt";
 import crypto from "node:crypto";
 import jwt from "jsonwebtoken";
 
-import { writeJson, readJson } from "../utils/fileStorage.js";
+import pool from "../config/db.js";
 
 const router = express.Router();
+
 const saltRounds = 10;
 const secret_key = process.env.JWT_SECRET;
 
+// Hash password
 async function hashPassword(password) {
   try {
-    const passwordHashed = await bcrypt.hash(password, saltRounds);
-    return passwordHashed;
-  } catch (e) {
+    return await bcrypt.hash(password, saltRounds);
+  } catch (error) {
+    console.error("Password hashing failed:", error);
     throw new Error("Failure while hashing password");
   }
 }
 
-async function addData(fileType, name, email, passwordHash) {
-  if (!fileType) {
-    throw new Error("File type missing");
-  }
-  const fileData = await readJson(fileType);
-  if (!Array.isArray(fileData)) {
-    throw new Error("Invalid file type returned");
-  }
-  const duplicateEntry = fileData.find((obj) => {
-    return obj.email.trim().toLowerCase() === email.trim().toLowerCase();
-  });
-  if (duplicateEntry) {
-    const err = new Error("Duplicate mail found");
-    err.code = 409;
-    throw err;
-  }
-
-  const id = crypto.randomUUID();
-  const obj = {
-    id,
-    name,
-    email,
-    passwordHash,
-  };
-
-  fileData.push(obj);
-
-  await writeJson(fileData, fileType);
-}
+// Signup
 router.post("/signup", async (req, res) => {
   const { name, email, password } = req.body || {};
 
+  // Input validation
   if (
     !name ||
     !email ||
@@ -62,6 +37,7 @@ router.post("/signup", async (req, res) => {
       message: "Invalid inputs given",
     });
   }
+
   if (name.trim() === "" || email.trim() === "") {
     return res.status(400).json({
       message: "Name or email cannot be empty",
@@ -73,7 +49,9 @@ router.post("/signup", async (req, res) => {
       message: "Password cannot be less than 8 characters",
     });
   }
+
   const normalizedMail = email.trim().toLowerCase();
+
   const emailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
 
   if (!emailRegex.test(normalizedMail)) {
@@ -84,25 +62,48 @@ router.post("/signup", async (req, res) => {
 
   try {
     const normalizedName = name.trim();
+
+    // Hash password
     const hashedPw = await hashPassword(password);
-    await addData("users", normalizedName, normalizedMail, hashedPw);
-    res.status(201).json({ name: normalizedName, email: normalizedMail });
-  } catch (e) {
-    let status = 500,
-      message = "Internal server error";
-    if (e.code === 409) {
-      ((status = 409), (message = e.message));
+
+    // Generate user ID
+    const id = crypto.randomUUID();
+
+    // Insert user into PostgreSQL
+    await pool.query(
+      `INSERT INTO public.users
+       (id, name, email, password_hash)
+       VALUES ($1, $2, $3, $4)`,
+      [id, normalizedName, normalizedMail, hashedPw],
+    );
+
+    return res.status(201).json({
+      name: normalizedName,
+      email: normalizedMail,
+    });
+  } catch (error) {
+    let status = 500;
+    let message = "Internal server error";
+
+    // PostgreSQL unique constraint violation
+    if (error.code === "23505") {
+      status = 409;
+      message = "Duplicate mail found";
     }
-    console.log("signup adding user failed " + e);
+
+    console.error("Signup failed:", error);
+
     return res.status(status).json({
-      message: message,
+      message,
     });
   }
 });
 
+// Login
 router.post("/login", async (req, res) => {
-  const { email, password } = req.body;
+  const { email, password } = req.body || {};
 
+  // Input validation
   if (
     !email ||
     !password ||
@@ -119,7 +120,9 @@ router.post("/login", async (req, res) => {
       message: "Password cannot be less than 8 characters",
     });
   }
+
   const normalizedMail = email.trim().toLowerCase();
+
   const emailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
 
   if (!emailRegex.test(normalizedMail)) {
@@ -127,36 +130,58 @@ router.post("/login", async (req, res) => {
       message: "Email format mismatch",
     });
   }
+
   try {
-    const fileData = await readJson("users");
-    if (!Array.isArray(fileData)) {
-      return res.status(500).json({
-        message: "Internal server error",
-      });
-    }
-    const existingUser = fileData.find((obj) => {
-      return obj.email.trim().toLowerCase() === normalizedMail;
-    });
+    // Find user in PostgreSQL
+    const result = await pool.query(
+      `SELECT id, name, email, password_hash
+       FROM public.users
+       WHERE LOWER(email) = $1`,
+      [normalizedMail],
+    );
+    const existingUser = result.rows[0];
+
     if (!existingUser) {
       return res.status(401).json({
         message: "Given email does not registed in rep log",
       });
     }
-    const isMatch = await bcrypt.compare(password, existingUser.passwordHash);
+
+    // Compare password
+    const isMatch = await bcrypt.compare(password, existingUser.password_hash);
+    console.log("Login debug:", {
+      email: normalizedMail,
+      userFound: Boolean(existingUser),
+      hashPrefix: existingUser?.password_hash?.substring(0, 7),
+      passwordLength: password.length,
+      isMatch,
+    });
+
     if (!isMatch) {
       return res.status(401).json({
         message: "Unauthorized failed password match",
       });
     }
+
+    if (!secret_key) {
+      console.error("JWT_SECRET is missing");
+      return res.status(500).json({
+        message: "Internal server error",
+      });
+    }
+
+    // Generate JWT
     const token = jwt.sign({ id: existingUser.id }, secret_key, {
       expiresIn: "1h",
     });
-    res.status(200).json({
+
+    return res.status(200).json({
       message: "Login success",
       token,
     });
-  } catch (v2) {
-    console.log("Invalid error occured in login " + v2);
+  } catch (error) {
+    console.error("Login failed:", error);
+
     return res.status(500).json({
       message: "Internal server error",
     });
